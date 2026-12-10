@@ -76,6 +76,7 @@ export default function Historial() {
   const [almacenes, setAlmacenes] = useState([])
   const [showFiltros, setShowFiltros] = useState(false)
   const [expandedId, setExpandedId] = useState(null)
+  const [fetchError, setFetchError] = useState(null)
   const debounceRef = useRef(null)
 
   useEffect(() => {
@@ -93,6 +94,7 @@ export default function Historial() {
 
   const fetchPage = useCallback(async ({ query, estado, origenId, destinoId, currentOffset, append }) => {
     append ? setLoadingMore(true) : setLoading(true)
+    setFetchError(null)
     try {
       let transfers = []
 
@@ -128,7 +130,8 @@ export default function Historial() {
         if (origenId) q = q.eq('origen_id', origenId)
         if (destinoId) q = q.eq('destino_id', destinoId)
 
-        const { data } = await q
+        const { data, error } = await q
+        if (error) throw error
         transfers = data || []
       } else {
         let q = supabase
@@ -142,7 +145,8 @@ export default function Historial() {
         if (origenId) q = q.eq('origen_id', origenId)
         if (destinoId) q = q.eq('destino_id', destinoId)
 
-        const { data } = await q
+        const { data, error } = await q
+        if (error) throw error
         transfers = data || []
       }
 
@@ -150,7 +154,8 @@ export default function Historial() {
       setOffset(currentOffset + transfers.length)
       setTransferencias(prev => append ? [...prev, ...transfers] : transfers)
     } catch (e) {
-      console.error(e)
+      console.error('Historial fetchPage error:', e)
+      setFetchError(e?.message || 'Error al cargar el historial')
     } finally {
       append ? setLoadingMore(false) : setLoading(false)
     }
@@ -334,6 +339,17 @@ export default function Historial() {
         {loading ? (
           <div className="flex justify-center py-12">
             <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div>
+          </div>
+        ) : fetchError ? (
+          <div className="text-center py-12">
+            <p className="text-red-500 text-sm mb-1">No se pudo cargar el historial</p>
+            <p className="text-gray-400 text-xs mb-4">{fetchError}</p>
+            <button
+              onClick={refresh}
+              className="px-4 py-2 bg-primary text-white text-sm rounded-lg font-medium"
+            >
+              Reintentar
+            </button>
           </div>
         ) : transferencias.length === 0 ? (
           <div className="text-center py-12 text-gray-400">
