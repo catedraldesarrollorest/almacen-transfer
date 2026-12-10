@@ -76,7 +76,11 @@ export default function Historial() {
   const [almacenes, setAlmacenes] = useState([])
   const [showFiltros, setShowFiltros] = useState(false)
   const [expandedId, setExpandedId] = useState(null)
+  const [expandedProds, setExpandedProds] = useState({})
+  const [loadingExpandId, setLoadingExpandId] = useState(null)
+  const [matchingProdsMap, setMatchingProdsMap] = useState({})
   const [fetchError, setFetchError] = useState(null)
+  const [exportingCSV, setExportingCSV] = useState(false)
   const debounceRef = useRef(null)
 
   useEffect(() => {
@@ -97,15 +101,23 @@ export default function Historial() {
     setFetchError(null)
     try {
       let transfers = []
+      let newMatchingProdsMap = {}
 
       if (query) {
         const [{ data: wMatches }, { data: pMatches }] = await Promise.all([
           supabase.from('warehouses').select('id').ilike('nombre', `%${query}%`).limit(200),
-          supabase.from('transferencia_productos').select('transferencia_id').ilike('producto', `%${query}%`).limit(500),
+          supabase.from('transferencia_productos').select('transferencia_id, producto').ilike('producto', `%${query}%`).limit(500),
         ])
 
         const wIds = wMatches?.map(w => w.id) || []
         const tIds = [...new Set(pMatches?.map(p => p.transferencia_id) || [])]
+
+        pMatches?.forEach(p => {
+          if (!newMatchingProdsMap[p.transferencia_id]) newMatchingProdsMap[p.transferencia_id] = []
+          if (!newMatchingProdsMap[p.transferencia_id].includes(p.producto)) {
+            newMatchingProdsMap[p.transferencia_id].push(p.producto)
+          }
+        })
 
         const searchParts = [
           `entrega_nombre.ilike.%${query}%`,
@@ -120,7 +132,7 @@ export default function Historial() {
 
         let q = supabase
           .from('transferencias')
-          .select('*, origen:origen_id(nombre), destino:destino_id(nombre), productos:transferencia_productos(*)')
+          .select('*, origen:origen_id(nombre), destino:destino_id(nombre)')
           .or(searchParts.join(','))
           .order('created_at', { ascending: false })
           .range(currentOffset, currentOffset + PAGE_SIZE - 1)
@@ -136,7 +148,7 @@ export default function Historial() {
       } else {
         let q = supabase
           .from('transferencias')
-          .select('*, origen:origen_id(nombre), destino:destino_id(nombre), productos:transferencia_productos(*)')
+          .select('*, origen:origen_id(nombre), destino:destino_id(nombre)')
           .order('created_at', { ascending: false })
           .range(currentOffset, currentOffset + PAGE_SIZE - 1)
 
@@ -153,6 +165,11 @@ export default function Historial() {
       setHasMore(transfers.length === PAGE_SIZE)
       setOffset(currentOffset + transfers.length)
       setTransferencias(prev => append ? [...prev, ...transfers] : transfers)
+      if (!append) {
+        setExpandedId(null)
+        setExpandedProds({})
+        setMatchingProdsMap(newMatchingProdsMap)
+      }
     } catch (e) {
       console.error('Historial fetchPage error:', e)
       setFetchError(e?.message || 'Error al cargar el historial')
@@ -167,6 +184,47 @@ export default function Historial() {
     setHasMore(false)
     fetchPage({ query: debouncedQuery, estado: filtroEstado, origenId: filtroOrigen, destinoId: filtroDestino, currentOffset: 0, append: false })
   }, [authLoading, fetchPage, debouncedQuery, filtroEstado, filtroOrigen, filtroDestino, location.key])
+
+  async function toggleExpand(id) {
+    if (expandedId === id) {
+      setExpandedId(null)
+      return
+    }
+    setExpandedId(id)
+    if (!expandedProds[id]) {
+      setLoadingExpandId(id)
+      try {
+        const { data } = await supabase
+          .from('transferencia_productos')
+          .select('*')
+          .eq('transferencia_id', id)
+        setExpandedProds(prev => ({ ...prev, [id]: data || [] }))
+      } finally {
+        setLoadingExpandId(null)
+      }
+    }
+  }
+
+  async function handleExportCSV() {
+    if (transferencias.length === 0 || exportingCSV) return
+    setExportingCSV(true)
+    try {
+      const ids = transferencias.map(t => t.id)
+      const { data: allProds } = await supabase
+        .from('transferencia_productos')
+        .select('*')
+        .in('transferencia_id', ids)
+      const prodsByTransfer = {}
+      allProds?.forEach(p => {
+        if (!prodsByTransfer[p.transferencia_id]) prodsByTransfer[p.transferencia_id] = []
+        prodsByTransfer[p.transferencia_id].push(p)
+      })
+      const withProds = transferencias.map(t => ({ ...t, productos: prodsByTransfer[t.id] || [] }))
+      exportCSV(withProds, { origen: nombreOrigen, destino: nombreDestino, estado: filtroEstado })
+    } finally {
+      setExportingCSV(false)
+    }
+  }
 
   function loadMore() {
     if (loadingMore || !hasMore) return
@@ -212,11 +270,15 @@ export default function Historial() {
           <div className="flex items-center gap-1">
             {!loading && transferencias.length > 0 && (
               <button
-                onClick={() => exportCSV(transferencias, { origen: nombreOrigen, destino: nombreDestino, estado: filtroEstado })}
+                onClick={handleExportCSV}
+                disabled={exportingCSV}
                 className="p-2 text-gray-500 hover:text-green-600 transition"
                 title="Exportar CSV"
               >
-                <Download className="w-5 h-5" />
+                {exportingCSV
+                  ? <div className="w-5 h-5 border-2 border-green-500 border-t-transparent rounded-full animate-spin" />
+                  : <Download className="w-5 h-5" />
+                }
               </button>
             )}
             <button
@@ -259,7 +321,6 @@ export default function Historial() {
           )}
         </div>
 
-        {/* Filtros de almacén */}
         {showFiltros && (
           <div className="mb-3 p-3 bg-gray-50 rounded-xl border border-gray-100 space-y-2">
             <div className="grid grid-cols-2 gap-2">
@@ -365,16 +426,14 @@ export default function Historial() {
           <div className="space-y-2">
             {transferencias.map(t => {
               const isOpen = expandedId === t.id
-              const productos = t.productos || []
-              const matchingProds = q
-                ? productos.filter(p => p.producto?.toLowerCase().includes(q))
-                : []
+              const matchingProds = q ? (matchingProdsMap[t.id] || []).map(p => ({ producto: p })) : []
+              const productos = expandedProds[t.id] || []
 
               return (
                 <div key={t.id} className="bg-white rounded-xl shadow-sm overflow-hidden">
                   <button
                     type="button"
-                    onClick={() => setExpandedId(isOpen ? null : t.id)}
+                    onClick={() => toggleExpand(t.id)}
                     className="w-full p-4 text-left"
                   >
                     <div className="flex items-start justify-between gap-2">
@@ -416,7 +475,11 @@ export default function Historial() {
 
                   {isOpen && (
                     <div className="border-t border-gray-100 px-4 pb-4 pt-2">
-                      {productos.length === 0 ? (
+                      {loadingExpandId === t.id ? (
+                        <div className="flex justify-center py-4">
+                          <div className="w-5 h-5 border-2 border-primary border-t-transparent rounded-full animate-spin" />
+                        </div>
+                      ) : productos.length === 0 ? (
                         <p className="text-xs text-gray-400 text-center py-2">Sin productos registrados</p>
                       ) : (
                         <div>
